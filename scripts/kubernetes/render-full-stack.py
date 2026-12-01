@@ -134,6 +134,17 @@ def validate_connections(services):
         raise ValueError("Aggregator sensor token does not match PANTAI_AUTH_TOKEN")
 
 
+def restrict_pod_nodes(pod_spec, nodes):
+    affinity = pod_spec.setdefault("affinity", {}).setdefault("nodeAffinity", {})
+    required = affinity.setdefault("requiredDuringSchedulingIgnoredDuringExecution", {
+        "nodeSelectorTerms": [{}],
+    })
+    for term in required["nodeSelectorTerms"]:
+        term.setdefault("matchExpressions", []).append({
+            "key": "kubernetes.io/hostname", "operator": "In", "values": nodes,
+        })
+
+
 def is_secret(key):
     return key == "DATABASE_URL" or bool(re.search(
         r"(PASSWORD|TOKENS?|API_KEYS?|PRIVATE_KEY|CLUSTER_KEY)$", key))
@@ -170,10 +181,15 @@ def validate_config(config):
         if len(group) != 3 or len(set(group)) != 3:
             raise ValueError("Each storageNodes group needs three distinct node hostnames")
         nodes.extend(group)
-    if len(set(nodes)) != 6:
+    allow_overlap = config.get("allowShardNodeOverlap", False)
+    if not isinstance(allow_overlap, bool):
+        raise ValueError("allowShardNodeOverlap must be a boolean")
+    if allow_overlap and len(set(nodes)) != 5:
+        raise ValueError("Five-node placement requires exactly one shared shard node")
+    if not allow_overlap and len(set(nodes)) != 6:
         raise ValueError("Shard groups must be disjoint: a node may not store both shards")
     if config.get("stableNodeName") not in nodes:
-        raise ValueError("stableNodeName must be one of the six configured nodes")
+        raise ValueError("stableNodeName must be one of the configured nodes")
 
 
 def service(name, port, target=None, node_port=None):
@@ -436,6 +452,9 @@ def main():
     config_path, secret_path, output = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
     config = json.loads(config_path.read_text())
     validate_config(config)
+    five_nodes = None
+    if config.get("allowShardNodeOverlap"):
+        five_nodes = sorted(set(config["storageNodes"]["a"] + config["storageNodes"]["b"]))
     with_observability = observability_enabled(config)
     for name in REQUIRED_RESOURCES:
         resource(config, name)
@@ -509,6 +528,8 @@ def main():
         obj["spec"]["activeDeadlineSeconds"] = 900
         if config.get("imagePullSecret"):
             obj["spec"]["template"]["spec"]["imagePullSecrets"] = [{"name": config["imagePullSecret"]}]
+        if five_nodes:
+            restrict_pod_nodes(obj["spec"]["template"]["spec"], five_nodes)
         version = json.dumps(obj["spec"], sort_keys=True) + "".join(
             (ROOT / "scripts/mongodb" / f).read_text()
             for f in ("start.sh", "init-replica-sets.js", "init-sharding.js"))
@@ -537,14 +558,25 @@ def main():
                               29092, "/var/lib/kafka/data", "10Gi", config.get("storageClassName"),
                               node_name=stable_node))
 
-    sensor_env = services["sensor-pantai"]["environment"]
+    sensor_env = services["sensor-pantai"]["environment"].copy()
+    sensor_exam = sensor_env.get("PANTAI_PROFILE") == "exam"
+    if sensor_exam:
+        sensor_env["PANTAI_KEY_FILE"] = "/var/run/pantai/key"
     env_objs, refs = env_objects("sensor-pantai", sensor_env)
     objects += env_objs
     sensor_image = services["sensor-pantai"]["image"]
     infra.append(service("sensor-pantai", 8080))
-    infra.append(stateful("sensor-pantai", sensor_image, refs, resource(config, "sensor-pantai"),
-                              8080, "/data", "2Gi", config.get("storageClassName"),
-                              node_name=stable_node))
+    sensor = stateful("sensor-pantai", sensor_image, refs, resource(config, "sensor-pantai"),
+                      8080, "/data", "2Gi", config.get("storageClassName"), node_name=stable_node)
+    if sensor_exam:
+        pod = sensor["spec"]["template"]["spec"]
+        pod["volumes"] = [{"name": "exam-key", "secret": {
+            "secretName": "sensor-pantai-exam-key", "items": [{"key": "key", "path": "key"}],
+        }}]
+        pod["containers"][0]["volumeMounts"].append({
+            "name": "exam-key", "mountPath": "/var/run/pantai", "readOnly": True,
+        })
+    infra.append(sensor)
 
     for name in APPS:
         env = services[name]["environment"].copy()
@@ -626,6 +658,8 @@ def main():
         template = obj.get("spec", {}).get("template")
         if not template:
             continue
+        if five_nodes and not (obj in mongo_items and obj["kind"] == "StatefulSet"):
+            restrict_pod_nodes(template["spec"], five_nodes)
         if pull_secret:
             template["spec"]["imagePullSecrets"] = [{"name": pull_secret}]
         values = {}

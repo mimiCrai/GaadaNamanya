@@ -22,6 +22,10 @@ Script membuat kubeconfig sementara untuk context eksplisit, melakukan preflight
 
 ## Topologi dan partisi
 
+Untuk menjalankan stack di lima node yang dapat dijadwalkan, gunakan `bash scripts/kubernetes/deploy-all-5.sh` dari `bnpb-a`. Skrip mengambil registry, tag, dan context dari konfigurasi deployment, menempatkan shard A di `bnpb-a/b/c` dan shard B di `bnpb-c/d/e`, lalu memakai image yang sudah dipublikasikan. Setel `SKIP_IMAGE_BUILD=0` jika image perlu dibangun dan di-push.
+
+Preflight memeriksa lima node tersebut dan menghentikan deploy jika PVC MongoDB masih terikat ke PV di luar kelompok node yang dituju. Penyimpanan lokal harus ditangani sebelum menjalankan konversi cluster. Pada topologi ini `bnpb-c` menampung kedua shard, sehingga pemeriksaan subset per node di verifier distribusi enam node perlu disesuaikan untuk pembuktian P1 berdasarkan cakupan per shard.
+
 | Node | Salinan data canonical | Komponen tambahan |
 | --- | --- | --- |
 | A | shard A, satu anggota | config server; singleton PostgreSQL, broker, sensor, API/consumer/mock |

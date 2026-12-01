@@ -36,6 +36,32 @@ class DeploymentTests(unittest.TestCase):
         self.config['storageNodes']['b'][0] = 'bnpb-a'
         with self.assertRaisesRegex(ValueError, 'disjoint'): r.validate_config(self.config)
 
+    def use_five_nodes(self):
+        self.config['storageNodes']['b'] = ['bnpb-c', 'bnpb-d', 'bnpb-e']
+        self.config['allowShardNodeOverlap'] = True
+
+    def test_five_node_preflight_counts_shared_node_once_and_budgets_both_shards(self):
+        self.use_five_nodes()
+        nodes = self.nodes()
+        self.assertEqual(len(c.validate(self.config, nodes, self.classes())), 5)
+        for node in nodes:
+            if node['metadata']['name'] == 'bnpb-c':
+                node['status']['allocatable']['memory'] = '2Gi'
+        with self.assertRaisesRegex(ValueError, 'bnpb-c.*2304Mi'):
+            c.validate(self.config, nodes, self.classes())
+
+    def test_five_node_preflight_rejects_volume_on_excluded_node(self):
+        self.use_five_nodes()
+        claim = {'metadata': {'name': 'data-canonical-shard-b-0'}, 'spec': {'volumeName': 'pv-b'}}
+        expression = {'key': 'kubernetes.io/hostname', 'operator': 'In', 'values': ['bnpb-f']}
+        volume = {'metadata': {'name': 'pv-b'}, 'spec': {'nodeAffinity': {'required': {
+            'nodeSelectorTerms': [{'matchExpressions': [expression]}],
+        }}}}
+        with self.assertRaisesRegex(ValueError, 'data-canonical-shard-b-0.*bnpb-f'):
+            c.validate_mongo_volumes(self.config, [claim], [volume])
+        expression['values'] = ['bnpb-c']
+        c.validate_mongo_volumes(self.config, [claim], [volume])
+
     def test_context_required(self):
         del self.config['context']
         with self.assertRaisesRegex(ValueError, 'context'): r.validate_config(self.config)
@@ -136,6 +162,20 @@ class DeploymentTests(unittest.TestCase):
             with patch.object(r, 'kubectl_objects', manifests), patch.object(sys, 'argv', ['render', str(path), str(init.TARGET), str(temp / 'out')]):
                 r.main()
             return {p.name: json.loads(p.read_text())['items'] for p in (temp / 'out').glob('*.json')}
+
+    def test_five_node_render_restricts_all_workloads_to_selected_nodes(self):
+        self.use_five_nodes()
+        manifests = self.render(self.config)
+        for items in manifests.values():
+            for obj in items:
+                if obj['kind'] not in ('Deployment', 'StatefulSet', 'Job'):
+                    continue
+                specs = obj['spec']['template']['spec']['affinity']['nodeAffinity']
+                terms = specs['requiredDuringSchedulingIgnoredDuringExecution']['nodeSelectorTerms']
+                for term in terms:
+                    nodes = next(expr['values'] for expr in term['matchExpressions']
+                                 if expr['key'] == 'kubernetes.io/hostname' and expr['operator'] == 'In')
+                    self.assertNotIn('bnpb-f', nodes, obj['metadata']['name'])
 
     def assert_observability(self, objects, workloads):
         def find(kind, name):

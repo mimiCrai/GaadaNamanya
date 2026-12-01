@@ -88,7 +88,7 @@ if python3 -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1]))["item
 fi
 bash "$root/scripts/kubernetes/verify-mongo.sh" "$namespace"
 bash "$root/scripts/kubernetes/verify-isolation.sh" "$namespace"
-python3 "$root/scripts/kubernetes/verify-platform.py" "$namespace"
+python3 "$root/scripts/kubernetes/verify-platform.py" "$namespace" "$config"
 # Smoke the real service path, using the owning application's secret inside the Pod.
 kubectl -n "$namespace" exec deployment/bnpb-aggregator -- node -e '
 (async()=>{for(const [url,headers] of [

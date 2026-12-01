@@ -62,8 +62,15 @@ def main():
         checked += 1
     if None in aggregators or len(aggregators) < 3:
         raise ValueError('Baseline requires Aggregators on at least three distinct nodes')
-    if any(None in group or len(group) != 3 for group in groups.values()) or groups['canonical-shard-a'] & groups['canonical-shard-b']:
-        raise ValueError('Data shard groups must each use three distinct, disjoint nodes')
+    if len(sys.argv) > 2:
+        config = json.loads(Path(sys.argv[2]).read_text())
+        r.validate_config(config)
+        expected_groups = {'canonical-shard-' + shard: set(nodes) for shard, nodes in config['storageNodes'].items()
+                           if shard in ('a', 'b')}
+        if groups != expected_groups:
+            raise ValueError('Actual data shard placement does not match the deployment config')
+    elif any(None in group or len(group) != 3 for group in groups.values()) or groups['canonical-shard-a'] & groups['canonical-shard-b']:
+        raise ValueError('Data shard groups must use three distinct nodes each; pass the deployment config to verify overlap')
     print(json.dumps({'checked_pods': checked, 'aggregator_nodes': sorted(aggregators),
                       'shard_nodes': {k: sorted(v) for k, v in groups.items()}}, indent=2))
 
